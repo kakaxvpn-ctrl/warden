@@ -1,4 +1,4 @@
-# Warden (v4)
+# Warden
 
 Telegram group moderation bot with an AI assistant (Qwen proxy), written in Rust.
 ربات مدیریت گروه تلگرام با دستیار هوش مصنوعی، نوشته‌شده با Rust.
