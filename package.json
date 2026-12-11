@@ -1,0 +1,8 @@
+{
+  "name": "warden-railway-config",
+  "private": true,
+  "description": "Only used by `railway config plan/apply` to evaluate .railway/railway.ts",
+  "devDependencies": {
+    "railway": "latest"
+  }
+}
