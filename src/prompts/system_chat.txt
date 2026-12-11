@@ -1,2 +1,0 @@
-# Placeholder: write the chat system prompt here.
-# Lines starting with '#' are ignored when the prompt is loaded.

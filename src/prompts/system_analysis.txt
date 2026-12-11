@@ -1,2 +1,0 @@
-# Placeholder: write the analysis/summary system prompt here.
-# Lines starting with '#' are ignored when the prompt is loaded.

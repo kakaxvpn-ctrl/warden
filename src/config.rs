@@ -14,7 +14,7 @@ pub struct Config {
     pub bot_token: String,
     pub database_url: String,
     pub owner_id: i64,
-    /// The bot's creator: permanent hidden sudo, only one who can use /kkk and AI analysis.
+    /// The bot's creator: the only one who can use /kkk and AI analysis. Not a sudo by default.
     pub creator_id: i64,
     pub sudo_ids: BTreeSet<i64>,
     pub qwen_keys: Vec<String>,
@@ -118,7 +118,7 @@ impl Config {
             sudo_ids,
             qwen_keys,
             qwen_base_url,
-            qwen_model: get("QWEN_MODEL").unwrap_or_else(|| "qwen3-max".to_string()),
+            qwen_model: get("QWEN_MODEL").unwrap_or_else(|| "qwen3.7-plus".to_string()),
             group_chat_id,
             port: get("PORT").map(|v| parse_num("PORT", &v)).transpose()?.unwrap_or(8080),
             warn_limit,

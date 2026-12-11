@@ -808,7 +808,7 @@ pub mod roles {
             ctx.reply(&format!("ℹ️ {} نقشی ندارد.", t.name)).await;
             return;
         }
-        if ctx.st.cfg.sudo_ids.contains(&t.id) || t.id == ctx.st.cfg.creator_id {
+        if ctx.st.cfg.sudo_ids.contains(&t.id) {
             ctx.reply("⛔️ این نقش قابل عزل نیست.").await;
             return;
         }
