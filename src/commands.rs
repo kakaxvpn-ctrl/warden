@@ -150,6 +150,8 @@ async fn set_any_group(ctx: &Ctx<'_>, on: bool) {
                 if let Err(e) = locks::sync_group_perms(ctx.st, chat).await {
                     tracing::warn!(chat, error = %e, "reopening a group failed");
                 }
+                // The bot no longer manages this group: leave right away.
+                let _ = ctx.st.tg.leave_chat(chat).await;
             }
         }
         Err(e) => tracing::warn!(error = %e, "listing chats failed"),
@@ -166,6 +168,10 @@ async fn set_any_group(ctx: &Ctx<'_>, on: bool) {
 /// consumed as a command (even if it was silently refused).
 pub async fn execute(ctx: &Ctx<'_>, parsed: &ParsedCommand) -> bool {
     let cmd = &parsed.command;
+    // /kkk and /offkkk: the creator only (everyone else is ignored silently).
+    if matches!(cmd, Command::AnyGroupOn | Command::AnyGroupOff) && ctx.actor != ctx.st.cfg.creator_id {
+        return true;
+    }
     // Silent refusal for users without access (before any lookup).
     if perms::authorize(ctx.actor_role, cmd, None, false) == Err(Denied::NoAccess) {
         return true;
@@ -802,8 +808,8 @@ pub mod roles {
             ctx.reply(&format!("ℹ️ {} نقشی ندارد.", t.name)).await;
             return;
         }
-        if ctx.st.cfg.sudo_ids.contains(&t.id) {
-            ctx.reply("⛔️ این سودو از تنظیمات سرور (SUDO_IDS) می‌آید و فقط از همان‌جا حذف می‌شود.").await;
+        if ctx.st.cfg.sudo_ids.contains(&t.id) || t.id == ctx.st.cfg.creator_id {
+            ctx.reply("⛔️ این نقش قابل عزل نیست.").await;
             return;
         }
         match db::roles::remove(&ctx.st.db, ctx.chat, t.id).await {
