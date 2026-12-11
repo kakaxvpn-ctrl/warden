@@ -29,6 +29,8 @@ pub struct Config {
     pub ai_rate_per_min: u32,
     pub ai_history_messages: usize,
     pub ai_history_chars: usize,
+    /// Send final AI answers as rich messages (falls back to plain text).
+    pub ai_rich_messages: bool,
     pub ai_cleanup: bool,
     pub ai_cleanup_idle_secs: u64,
     pub retention_days: i64,
@@ -75,8 +77,10 @@ impl Config {
             bail!("BOT_TOKEN does not look like a Telegram bot token");
         }
         let database_url = req("DATABASE_URL")?;
-        let owner_id: i64 = parse_num("OWNER_ID", &req("OWNER_ID")?)?;
-        let creator_id: i64 = parse_num("CREATOR_ID", &req("CREATOR_ID")?)?;
+        // 0 = not set: the Telegram group creator is then the owner.
+        let owner_id: i64 = get("OWNER_ID").map(|v| parse_num("OWNER_ID", &v)).transpose()?.unwrap_or(0);
+        // 0 = nobody can use /kkk and AI analysis as the creator.
+        let creator_id: i64 = get("CREATOR_ID").map(|v| parse_num("CREATOR_ID", &v)).transpose()?.unwrap_or(0);
         let group_chat_id: i64 = parse_num("GROUP_CHAT_ID", &req("GROUP_CHAT_ID")?)?;
 
         let mut sudo_ids = BTreeSet::new();
@@ -123,13 +127,32 @@ impl Config {
             port: get("PORT").map(|v| parse_num("PORT", &v)).transpose()?.unwrap_or(8080),
             warn_limit,
             warn_action,
-            warn_mute_secs: get("WARN_MUTE_SECS").map(|v| parse_num("WARN_MUTE_SECS", &v)).transpose()?.unwrap_or(86_400),
+            warn_mute_secs: get("WARN_MUTE_SECS")
+                .map(|v| parse_num("WARN_MUTE_SECS", &v))
+                .transpose()?
+                .unwrap_or(86_400),
             ai_rate_per_min: get("AI_RATE_PER_MIN").map(|v| parse_num("AI_RATE_PER_MIN", &v)).transpose()?.unwrap_or(6),
-            ai_history_messages: get("AI_HISTORY_MESSAGES").map(|v| parse_num("AI_HISTORY_MESSAGES", &v)).transpose()?.unwrap_or(20),
-            ai_history_chars: get("AI_HISTORY_CHARS").map(|v| parse_num("AI_HISTORY_CHARS", &v)).transpose()?.unwrap_or(12_000),
+            ai_history_messages: get("AI_HISTORY_MESSAGES")
+                .map(|v| parse_num("AI_HISTORY_MESSAGES", &v))
+                .transpose()?
+                .unwrap_or(20),
+            ai_history_chars: get("AI_HISTORY_CHARS")
+                .map(|v| parse_num("AI_HISTORY_CHARS", &v))
+                .transpose()?
+                .unwrap_or(12_000),
+            ai_rich_messages: get("AI_RICH_MESSAGES")
+                .map(|v| parse_bool("AI_RICH_MESSAGES", &v))
+                .transpose()?
+                .unwrap_or(true),
             ai_cleanup: get("QWEN_CLEANUP").map(|v| parse_bool("QWEN_CLEANUP", &v)).transpose()?.unwrap_or(true),
-            ai_cleanup_idle_secs: get("QWEN_CLEANUP_IDLE_SECS").map(|v| parse_num("QWEN_CLEANUP_IDLE_SECS", &v)).transpose()?.unwrap_or(300),
-            retention_days: get("MESSAGE_RETENTION_DAYS").map(|v| parse_num("MESSAGE_RETENTION_DAYS", &v)).transpose()?.unwrap_or(30),
+            ai_cleanup_idle_secs: get("QWEN_CLEANUP_IDLE_SECS")
+                .map(|v| parse_num("QWEN_CLEANUP_IDLE_SECS", &v))
+                .transpose()?
+                .unwrap_or(300),
+            retention_days: get("MESSAGE_RETENTION_DAYS")
+                .map(|v| parse_num("MESSAGE_RETENTION_DAYS", &v))
+                .transpose()?
+                .unwrap_or(30),
         })
     }
 }
@@ -165,6 +188,16 @@ mod tests {
         assert_eq!(c.port, 8080);
         assert!(c.ai_cleanup);
         assert!(c.sudo_ids.is_empty());
+        assert!(c.ai_rich_messages);
+    }
+
+    #[test]
+    fn owner_and_creator_are_optional() {
+        let mut m = base();
+        m.remove("OWNER_ID");
+        m.remove("CREATOR_ID");
+        let c = load(&m).unwrap();
+        assert_eq!((c.owner_id, c.creator_id), (0, 0));
     }
 
     #[test]
@@ -177,7 +210,7 @@ mod tests {
 
     #[test]
     fn missing_and_invalid() {
-        for k in ["BOT_TOKEN", "DATABASE_URL", "OWNER_ID", "CREATOR_ID", "GROUP_CHAT_ID", "QWEN_KEYS", "QWEN_BASE_URL"] {
+        for k in ["BOT_TOKEN", "DATABASE_URL", "GROUP_CHAT_ID", "QWEN_KEYS", "QWEN_BASE_URL"] {
             let mut m = base();
             m.remove(k);
             assert!(load(&m).is_err(), "{k}");

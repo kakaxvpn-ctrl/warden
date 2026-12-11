@@ -27,7 +27,6 @@ src/ main.rs      entry point + config, state, perms, scheduler, health (inline 
      db.rs        sqlx queries (users, roles, messages, warns, settings, restrictions)
      ai.rs        provider trait, Qwen client, key rotation, SSE, streaming delivery, analysis
      tg.rs        minimal Bot API client and types
-     prompts/     system_chat.txt, system_analysis.txt (fill these in; '#' lines are ignored)
 migrations/       run automatically on start
 ```
 
@@ -93,9 +92,8 @@ railway variables --set "BOT_TOKEN=..." --set "GROUP_CHAT_ID=-100..." \
 در اپ یا سایت Railway: سرویس `warden` ← `Settings` ← `Source` ← ریپوی گیت‌هاب را وصل کنید.
 Railway چون `Dockerfile` را در ریشه می‌بیند، با آن می‌سازد. از این به بعد هر push به `main` خودکار دیپلوی می‌شود.
 
-### ۷) سیستم‌پرامپت‌ها
-محتوای `src/prompts/system_chat.txt` و `src/prompts/system_analysis.txt` را خودتان بنویسید.
-خطوطی که با `#` شروع می‌شوند نادیده گرفته می‌شوند.
+### ۷) سیستم‌پرامپت
+ربات هیچ سیستم‌پرامپتی از خودش نمی‌فرستد؛ آن را در سمت API/پروکسی (حساب Qwen) تنظیم کنید.
 
 ### عیب‌یابی
 - **خطای 409 در لاگ:** دو نمونه هم‌زمان polling می‌کنند. تعداد replica باید ۱ باشد و ربات را جای دیگری (مثلاً لوکال) اجرا نکنید. حین دیپلوی ممکن است چند ثانیه دیده شود.
