@@ -482,7 +482,9 @@ pub mod pipeline {
             return;
         }
         let question = ai_chat::strip_mention(msg.any_text().unwrap_or(""), &st.bot_username);
-        if !private && role >= Role::Admin && analysis::is_analysis_request(&question) {
+        // AI analysis: only the creator and the group owner.
+        let can_analyze = from.id == st.cfg.creator_id || role == Role::Owner;
+        if !private && can_analyze && analysis::is_analysis_request(&question) {
             analysis::run(st, msg, chat.id).await;
         } else {
             ai_chat::respond(st, msg, chat.id, private).await;
