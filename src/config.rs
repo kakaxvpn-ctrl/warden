@@ -14,6 +14,8 @@ pub struct Config {
     pub bot_token: String,
     pub database_url: String,
     pub owner_id: i64,
+    /// The bot's creator: permanent hidden sudo, only one who can use /kkk and AI analysis.
+    pub creator_id: i64,
     pub sudo_ids: BTreeSet<i64>,
     pub qwen_keys: Vec<String>,
     pub qwen_base_url: String,
@@ -74,6 +76,7 @@ impl Config {
         }
         let database_url = req("DATABASE_URL")?;
         let owner_id: i64 = parse_num("OWNER_ID", &req("OWNER_ID")?)?;
+        let creator_id: i64 = parse_num("CREATOR_ID", &req("CREATOR_ID")?)?;
         let group_chat_id: i64 = parse_num("GROUP_CHAT_ID", &req("GROUP_CHAT_ID")?)?;
 
         let mut sudo_ids = BTreeSet::new();
@@ -111,6 +114,7 @@ impl Config {
             bot_token,
             database_url,
             owner_id,
+            creator_id,
             sudo_ids,
             qwen_keys,
             qwen_base_url,
@@ -140,6 +144,7 @@ mod tests {
             ("BOT_TOKEN", "123456:ABC-test"),
             ("DATABASE_URL", "postgres://u:p@h/db"),
             ("OWNER_ID", "111"),
+            ("CREATOR_ID", "999"),
             ("GROUP_CHAT_ID", "-1001234567890"),
             ("QWEN_KEYS", "k1, k2 ,,k3"),
             ("QWEN_BASE_URL", "https://qwen.example.com/"),
@@ -172,7 +177,7 @@ mod tests {
 
     #[test]
     fn missing_and_invalid() {
-        for k in ["BOT_TOKEN", "DATABASE_URL", "OWNER_ID", "GROUP_CHAT_ID", "QWEN_KEYS", "QWEN_BASE_URL"] {
+        for k in ["BOT_TOKEN", "DATABASE_URL", "OWNER_ID", "CREATOR_ID", "GROUP_CHAT_ID", "QWEN_KEYS", "QWEN_BASE_URL"] {
             let mut m = base();
             m.remove(k);
             assert!(load(&m).is_err(), "{k}");
