@@ -314,6 +314,10 @@ async fn apply_input(st: &AppState, a: Awaiting, user: i64, text: &str) -> Resul
 /// Inline-button presses (`p:*` panel, `cap:*` captcha).
 pub async fn on_callback(st: &AppState, cb: CallbackQuery) {
     let data = cb.data.clone().unwrap_or_default();
+    if data.starts_with("capban:") {
+        captcha::on_ban_callback(st, &cb, &data).await;
+        return;
+    }
     if data.starts_with("cap:") {
         captcha::on_callback(st, &cb, &data).await;
         return;
