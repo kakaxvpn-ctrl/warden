@@ -101,17 +101,9 @@ pub async fn on_join(st: &AppState, chat: i64, user: &User) {
     }
     tracing::info!(chat, user = user.id, "captcha: challenging new member");
     if let Err(e) = st.tg.restrict_chat_member(chat, user.id, &closed_permissions(), None).await {
+        // Still show the captcha so the problem is visible; the creator is told how to fix it.
         tracing::warn!(chat, error = %e, "captcha: cannot restrict (is the bot an admin?)");
-        let _ = db::captcha::take(&st.db, chat, user.id).await;
-        notify_creator(
-            st,
-            &format!(
-                "کپچا اجرا نشد: محدود کردن کاربر ممکن نیست ({}). ربات باید ادمین با دسترسی محدود کردن اعضا باشد.",
-                e.description()
-            ),
-        )
-        .await;
-        return;
+        notify_creator(st, &format!("کپچا بدون محدودیت اجرا شد، چون ربات دسترسی ندارد ({}). در گروه ربات را ادمین کنید و دسترسی «Ban users / محدود کردن اعضا» را بدهید.", e.description())).await;
     }
     let text = format!(
         "کاربر {} برای اینکه تایید کنید کاربر واقعی هستید باید کپچای زیر را حل کنید\n\nحاصل {} + {} چند میشه؟",
