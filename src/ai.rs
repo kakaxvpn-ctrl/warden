@@ -610,8 +610,12 @@ pub mod client {
                 match res {
                     Ok(r) if r.status().is_success() => tracing::debug!(key_index = index, "upstream chats deleted"),
                     Ok(r) => {
-                        tracing::warn!(status = r.status().as_u16(), key_index = index, "chat cleanup rejected");
-                        self.keys.mark_dirty(index);
+                        let status = r.status().as_u16();
+                        tracing::warn!(status, key_index = index, "chat cleanup rejected");
+                        // A revoked/invalid key will never succeed: do not retry it every tick.
+                        if !matches!(status, 401 | 403) {
+                            self.keys.mark_dirty(index);
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(error = %e.without_url(), key_index = index, "chat cleanup failed");
