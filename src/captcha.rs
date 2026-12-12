@@ -78,10 +78,15 @@ pub async fn enabled(st: &AppState) -> bool {
 
 /// A user joined `chat`: restrict them and post the captcha. Safe to call twice for the same join.
 pub async fn on_join(st: &AppState, chat: i64, user: &User) {
-    if user.is_bot || user.id == st.bot_id || !enabled(st).await {
+    if user.is_bot || user.id == st.bot_id {
         return;
     }
-    if st.role_of(chat, user.id).await >= Role::Vip || user.id == st.cfg.creator_id {
+    if !enabled(st).await {
+        tracing::debug!(user = user.id, "captcha: off, skipping");
+        return;
+    }
+    if st.role_of(chat, user.id).await >= Role::Vip {
+        tracing::info!(user = user.id, "captcha: trusted role, skipping");
         return;
     }
     let ch = make_challenge();
@@ -94,9 +99,18 @@ pub async fn on_join(st: &AppState, chat: i64, user: &User) {
             return;
         }
     }
+    tracing::info!(chat, user = user.id, "captcha: challenging new member");
     if let Err(e) = st.tg.restrict_chat_member(chat, user.id, &closed_permissions(), None).await {
         tracing::warn!(chat, error = %e, "captcha: cannot restrict (is the bot an admin?)");
         let _ = db::captcha::take(&st.db, chat, user.id).await;
+        notify_creator(
+            st,
+            &format!(
+                "کپچا اجرا نشد: محدود کردن کاربر ممکن نیست ({}). ربات باید ادمین با دسترسی محدود کردن اعضا باشد.",
+                e.description()
+            ),
+        )
+        .await;
         return;
     }
     let text = format!(
@@ -110,7 +124,17 @@ pub async fn on_join(st: &AppState, chat: i64, user: &User) {
         .iter()
         .map(|o| json!({"text": o.to_string(), "callback_data": callback_data(user.id, *o), "style": "primary"}))
         .collect();
-    match st.tg.send_message_kb(chat, &text, Some("HTML"), &json!([row])).await {
+    let mut sent = st.tg.send_message_kb(chat, &text, Some("HTML"), &json!([row])).await;
+    if sent.is_err() {
+        // Retry without the optional colour style, in case the client/API rejects it.
+        let plain: Vec<Value> = ch
+            .options
+            .iter()
+            .map(|o| json!({"text": o.to_string(), "callback_data": callback_data(user.id, *o)}))
+            .collect();
+        sent = st.tg.send_message_kb(chat, &text, Some("HTML"), &json!([plain])).await;
+    }
+    match sent {
         Ok(m) => {
             let _ = db::captcha::set_message(&st.db, chat, user.id, m.message_id).await;
         }
@@ -119,7 +143,14 @@ pub async fn on_join(st: &AppState, chat: i64, user: &User) {
             // Do not leave the user muted without a way out.
             let _ = db::captcha::take(&st.db, chat, user.id).await;
             let _ = st.tg.restrict_chat_member(chat, user.id, &permissions_for(st, chat).await, None).await;
+            notify_creator(st, &format!("کپچا اجرا نشد: ارسال پیام ناموفق بود ({}).", e.description())).await;
         }
+    }
+}
+
+async fn notify_creator(st: &AppState, text: &str) {
+    if st.cfg.creator_id != 0 {
+        let _ = st.tg.send_message(st.cfg.creator_id, &format!("⚠️ {text}"), None, None).await;
     }
 }
 

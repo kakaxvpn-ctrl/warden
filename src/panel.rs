@@ -102,7 +102,7 @@ pub fn home_keyboard(s: &Snapshot) -> Value {
         [btn(&format!("🤖 ربات: {ai_t}"), "p:ai", Some(ai_s)), btn(&format!("🧩 کپچا: {cap_t}"), "p:cap", Some(cap_s))],
         [btn("🔑 کلید جدید", "p:key", Some("primary")), btn("🧠 تنظیم مدل", "p:model", Some("primary"))],
         [btn("📊 سقف روزانه", "p:limit", None), btn("♻️ ریست مصرف کاربر", "p:reset", None)],
-        [btn("🚫 بن کاربر", "p:ban", Some("danger")), btn("✅ آزادسازی کاربر", "p:unban", Some("success"))],
+        [btn("🚫 بن از هوش مصنوعی", "p:ban", Some("danger")), btn("✅ رفع بن هوش مصنوعی", "p:unban", Some("success"))],
         [btn("📝 لیست پاسخ‌ها", "p:list", None), btn("🔄 تازه‌سازی", "p:home", None)]
     ])
 }
@@ -129,8 +129,8 @@ fn prompt(a: Awaiting) -> &'static str {
         Awaiting::Model => "🧠 نام مدل را بفرستید. مثال: qwen3.7-plus",
         Awaiting::Limit => "📊 سقف پیام روزانه‌ی هر کاربر را به صورت عدد بفرستید.\n۰ یعنی نامحدود.",
         Awaiting::ResetUser => "♻️ آیدی عددی یا @یوزرنیم کاربر را بفرستید تا مصرف امروزش صفر شود.",
-        Awaiting::BanUser => "🚫 آیدی عددی یا @یوزرنیم کاربر را بفرستید تا در گروه بن شود.",
-        Awaiting::UnbanUser => "✅ آیدی عددی یا @یوزرنیم کاربر را بفرستید تا از بن خارج شود.",
+        Awaiting::BanUser => "🚫 آیدی عددی یا @یوزرنیم کاربر را بفرستید تا از استفاده از هوش مصنوعی محروم شود.",
+        Awaiting::UnbanUser => "✅ آیدی عددی یا @یوزرنیم کاربر را بفرستید تا دوباره بتواند از هوش مصنوعی استفاده کند.",
         Awaiting::ListWords => list_prompt(),
     }
 }
@@ -291,17 +291,13 @@ async fn apply_input(st: &AppState, a: Awaiting, user: i64, text: &str) -> Resul
             if id == user || id == st.cfg.creator_id || id == st.cfg.owner_id || id == st.bot_id {
                 return Err("این کاربر قابل بن شدن نیست.".into());
             }
-            let group = st.cfg.group_chat_id;
-            let res = if a == Awaiting::BanUser {
-                st.tg.ban_chat_member(group, id, None).await
+            let on = a == Awaiting::BanUser;
+            db::flags::set_bool(&st.db, &ai_ban_key(id), on).await.map_err(db_err)?;
+            Ok(if on {
+                format!("🚫 کاربر {id} از هوش مصنوعی محروم شد.")
             } else {
-                st.tg.unban_chat_member(group, id).await
-            };
-            match res {
-                Ok(_) if a == Awaiting::BanUser => Ok(format!("🚫 کاربر {id} بن شد.")),
-                Ok(_) => Ok(format!("✅ کاربر {id} آزاد شد.")),
-                Err(e) => Err(format!("تلگرام نپذیرفت: {}", e.description())),
-            }
+                format!("✅ محرومیت کاربر {id} از هوش مصنوعی برداشته شد.")
+            })
         }
         Awaiting::ListWords => {
             let words = parse_words(text);
@@ -428,6 +424,10 @@ pub async fn post_words(st: &AppState, chat: i64, target: i64, words: &[String])
 
 // ---- gating and alerts for the AI ----
 
+pub fn ai_ban_key(user: i64) -> String {
+    format!("ai_ban_{user}")
+}
+
 /// `Err(text)` when this user may not use the AI right now. Counts the request otherwise.
 pub async fn ai_gate(st: &AppState, user: i64) -> Result<(), String> {
     if db::flags::get_bool(&st.db, AI_OFF_FLAG).await.unwrap_or(false) {
@@ -435,6 +435,9 @@ pub async fn ai_gate(st: &AppState, user: i64) -> Result<(), String> {
     }
     if st.cfg.creator_id != 0 && user == st.cfg.creator_id {
         return Ok(());
+    }
+    if db::flags::get_bool(&st.db, &ai_ban_key(user)).await.unwrap_or(false) {
+        return Err("⛔️ شما از استفاده از هوش مصنوعی محروم شده‌اید.".into());
     }
     let limit = db::kv::get_i64(&st.db, LIMIT_KEY, 0).await;
     if limit > 0 {
