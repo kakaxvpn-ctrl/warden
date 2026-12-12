@@ -67,8 +67,9 @@ pub mod ai_chat {
         let name = if from.first_name.trim().is_empty() { from.id.to_string() } else { from.first_name.clone() };
         let messages = build_messages(&st.prompt_chat, &history, st.bot_id, &name, &question, st.cfg.ai_history_chars);
 
-        let stream = match tokio::time::timeout(CONNECT_TIMEOUT, st.ai.provider.stream_chat(&messages)).await {
-            Ok(Ok(s)) => s,
+        // `stream_chat_in` keeps this chat on the same upstream account (key affinity).
+        let reply = match tokio::time::timeout(CONNECT_TIMEOUT, st.ai.provider.stream_chat_in(chat, &messages)).await {
+            Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "AI request failed");
                 let _ = st.tg.send_message(chat, &ai_error_text(&e), Some(msg.message_id), None).await;
@@ -82,6 +83,8 @@ pub mod ai_chat {
                 return;
             }
         };
+        let raw = reply.raw.clone();
+        let stream = reply.text;
 
         let stop = st.ai.stops.register(chat);
         let opts = DeliverOpts { chat_id: chat, reply_to: Some(msg.message_id), private, rich: st.use_rich() };
@@ -91,13 +94,22 @@ pub mod ai_chat {
         match result {
             Ok(Ok(done)) => {
                 // Keep the answer in history so follow-up questions have context.
+                // IMPORTANT: re-attach the hidden qwen_metadata comment. The proxy
+                // reads it from the assistant history and continues the SAME upstream
+                // chat; without it every message would open a brand-new chat.
                 if let Some(first) = done.message_ids.first() {
+                    let mut store_text = done.text;
+                    let raw_text = raw.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(meta) = crate::ai::strip::extract_metadata(&raw_text) {
+                        store_text.push('\n');
+                        store_text.push_str(&meta);
+                    }
                     st.store(NewMessage {
                         chat_id: chat,
                         message_id: *first,
                         user_id: st.bot_id,
                         reply_to: Some(msg.message_id),
-                        text: Some(done.text),
+                        text: Some(store_text),
                         sent_at: chrono::Utc::now(),
                     });
                 }
@@ -452,7 +464,12 @@ pub mod pipeline {
                 let allowed_here = if private {
                     matches!(
                         parsed.command,
-                        parser::Command::Start | parser::Command::AnyGroupOn | parser::Command::AnyGroupOff
+                        parser::Command::Start
+                            | parser::Command::AnyGroupOn
+                            | parser::Command::AnyGroupOff
+                            | parser::Command::BotOn
+                            | parser::Command::BotOff
+                            | parser::Command::List(_)
                     )
                 } else {
                     !parsed.command.private_only()
@@ -479,6 +496,10 @@ pub mod pipeline {
             || msg.reply_to_message.as_ref().and_then(|r| r.from.as_ref()).is_some_and(|u| u.id == st.bot_id)
             || msg.mentions_bot(&st.bot_username);
         if !to_bot {
+            return;
+        }
+        // /offbot: AI answers are temporarily disabled in this chat (moderation stays on).
+        if crate::db::flags::get_bool(&st.db, &format!("ai_off_{}", chat.id)).await.unwrap_or(false) {
             return;
         }
         let question = ai_chat::strip_mention(msg.any_text().unwrap_or(""), &st.bot_username);

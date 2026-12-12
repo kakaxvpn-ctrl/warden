@@ -67,6 +67,12 @@ pub enum Command {
         kind: Option<LockType>,
     },
     RestrainList,
+    /// `/onbot` (ADMIN+): AI answers in this chat are turned back on.
+    BotOn,
+    /// `/offbot` (ADMIN+): AI answers in this chat are temporarily turned off.
+    BotOff,
+    /// `/list` (ADMIN+): blank-line separated slides, each sent as its own reply.
+    List(String),
 }
 
 impl Command {
@@ -92,7 +98,15 @@ impl ParsedCommand {
 /// Parse a message text. Returns `None` when it is not a (complete) command.
 pub fn parse(text: &str) -> Option<ParsedCommand> {
     let t = text.trim();
-    if t.is_empty() || t.chars().count() > MAX_COMMAND_LEN {
+    if t.is_empty() {
+        return None;
+    }
+    // `/list` carries a free-form multi-line payload; handle it before the
+    // generic grammar (and before the command-length cap).
+    if let Some(payload) = list_payload(t) {
+        return ParsedCommand::new(Command::List(payload), None);
+    }
+    if t.chars().count() > MAX_COMMAND_LEN {
         return None;
     }
     let (body, slash) = strip_slash(t);
@@ -118,6 +132,18 @@ pub fn parse(text: &str) -> Option<ParsedCommand> {
         }
     }
     None
+}
+
+/// `/list ...` (slash only, optional `@botname`). Keeps the raw payload:
+/// newlines and blank lines are meaningful (slide separators).
+fn list_payload(t: &str) -> Option<String> {
+    let r = t.strip_prefix('/')?;
+    let end = r.find(char::is_whitespace).unwrap_or(r.len());
+    let word = r[..end].split('@').next().unwrap_or("");
+    if !word.eq_ignore_ascii_case("list") {
+        return None;
+    }
+    Some(r[end..].trim().to_string())
 }
 
 /// Remove a leading `/` and a `@botname` suffix of the first word.
@@ -154,13 +180,15 @@ fn take_target(toks: &mut Vec<String>) -> Option<Target> {
 fn parse_args(kind: Kind, rest: &str) -> Option<ParsedCommand> {
     let mut toks = tokens(rest);
     match kind {
-        Kind::Start | Kind::AnyGroupOn | Kind::AnyGroupOff => {
+        Kind::Start | Kind::AnyGroupOn | Kind::AnyGroupOff | Kind::BotOn | Kind::BotOff => {
             if !toks.is_empty() {
                 return None;
             }
             let command = match kind {
                 Kind::AnyGroupOn => Command::AnyGroupOn,
                 Kind::AnyGroupOff => Command::AnyGroupOff,
+                Kind::BotOn => Command::BotOn,
+                Kind::BotOff => Command::BotOff,
                 _ => Command::Start,
             };
             ParsedCommand::new(command, None)
@@ -762,6 +790,8 @@ pub mod aliases {
         Start,
         AnyGroupOn,
         AnyGroupOff,
+        BotOn,
+        BotOff,
     }
 
     /// (kind, aliases, slash_only)
@@ -795,6 +825,8 @@ pub mod aliases {
         (Kind::Start, &["start"], true),
         (Kind::AnyGroupOn, &["kkk"], true),
         (Kind::AnyGroupOff, &["offkkk"], true),
+        (Kind::BotOn, &["onbot", "on bot"], true),
+        (Kind::BotOff, &["offbot", "off bot"], true),
     ];
 
     pub struct AliasEntry {

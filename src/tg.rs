@@ -172,6 +172,57 @@ pub mod client {
             self.call("sendMessage", &b).await
         }
 
+        /// Upload bytes via multipart/form-data (`sendPhoto`, `sendAnimation`,
+        /// `sendDocument`). Retries on flood-wait like `call`.
+        #[allow(clippy::too_many_arguments)]
+        pub async fn send_media_bytes(
+            &self,
+            method: &str,
+            field: &str,
+            chat_id: i64,
+            bytes: &[u8],
+            filename: &str,
+            caption: Option<&str>,
+            reply_to: Option<i64>,
+        ) -> Result<Message, ApiError> {
+            let mut attempts = 0u32;
+            loop {
+                attempts += 1;
+                let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+                    .file_name(filename.to_string())
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| ApiError::Decode(e.to_string()))?;
+                let mut form =
+                    reqwest::multipart::Form::new().text("chat_id", chat_id.to_string()).part(field.to_string(), part);
+                if let Some(c) = caption {
+                    form = form.text("caption", c.to_string());
+                }
+                if let Some(r) = reply_to {
+                    form = form.text(
+                        "reply_parameters",
+                        json!({"message_id": r, "allow_sending_without_reply": true}).to_string(),
+                    );
+                }
+                let res = self.http.post(format!("{}/{method}", self.base)).multipart(form).send().await;
+                let outcome = match res {
+                    Ok(resp) => match resp.text().await {
+                        Ok(text) => parse_response(&text),
+                        Err(e) => Err(ApiError::Network(e.without_url().to_string())),
+                    },
+                    Err(e) => Err(ApiError::Network(e.without_url().to_string())),
+                };
+                match outcome {
+                    Ok(v) => return serde_json::from_value(v).map_err(|e| ApiError::Decode(e.to_string())),
+                    Err(ApiError::Api { code: 429, retry_after, .. }) if attempts <= 3 => {
+                        let secs = retry_after.unwrap_or(2).clamp(1, 30);
+                        tracing::warn!(method, secs, "flood wait (upload)");
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
         pub async fn edit_message_text(&self, chat_id: i64, message_id: i64, text: &str) -> Result<Value, ApiError> {
             self.call(
                 "editMessageText",

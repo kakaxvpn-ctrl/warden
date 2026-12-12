@@ -33,7 +33,11 @@ pub mod analysis {
             .iter()
             .map(|m| {
                 let t = m.sent_at.with_timezone(&Tehran).format("%H:%M");
-                format!("[{t}] {}: {}", m.name, truncate_chars(&m.text.replace('\n', " "), 600))
+                format!(
+                    "[{t}] {}: {}",
+                    m.name,
+                    truncate_chars(&super::strip::strip_all(&m.text).replace('\n', " "), 600)
+                )
             })
             .collect()
     }
@@ -138,7 +142,7 @@ pub mod analysis {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::ai::provider::TextStream;
+        use crate::ai::provider::ChatStream;
         use async_trait::async_trait;
         use chrono::{TimeZone, Utc};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -174,11 +178,10 @@ pub mod analysis {
 
         #[async_trait]
         impl LlmProvider for Fake {
-            async fn stream_chat(&self, messages: &[ChatMessage]) -> Result<TextStream, AiError> {
+            async fn stream_chat(&self, messages: &[ChatMessage]) -> Result<ChatStream, AiError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 let n = messages.last().map(|m| m.content.chars().count()).unwrap_or(0);
-                // Each summary is much shorter than its input.
-                Ok(Box::pin(stream::iter(vec![Ok(format!("S{}", n % 7))])))
+                Ok(ChatStream::plain(Box::pin(stream::iter(vec![Ok(format!("S{}", n % 7))]))))
             }
         }
 
@@ -217,6 +220,7 @@ pub mod chat {
     //! Builds the message list sent to the model from stored group history.
 
     use super::provider::ChatMessage;
+    use super::strip::{extract_metadata, strip_all};
     use crate::db::messages::StoredMessage;
 
     /// Longest single history message kept (longer ones are cut).
@@ -241,6 +245,19 @@ pub mod chat {
         }
     }
 
+    /// Assistant history text: cut the visible part if needed, but ALWAYS keep the
+    /// hidden `<!-- qwen_metadata: ... -->` comment — the qwen-api proxy needs it to
+    /// continue the same upstream chat (otherwise every message opens a new chat).
+    fn assistant_text(stored: &str) -> String {
+        let visible = strip_all(stored);
+        let mut t = truncate_chars(visible.trim_end(), MAX_MESSAGE_CHARS);
+        if let Some(meta) = extract_metadata(stored) {
+            t.push('\n');
+            t.push_str(&meta);
+        }
+        t
+    }
+
     /// `system` + as much recent history as fits in `max_chars` + the current question.
     /// The bot's own earlier messages become `assistant` turns; everyone else is a `user`
     /// turn prefixed with their name. Consecutive turns with the same role are merged.
@@ -259,7 +276,7 @@ pub mod chat {
         let mut picked: Vec<(&'static str, String)> = Vec::new();
         for m in history.iter().rev() {
             let (role, text) = if m.user_id == bot_id {
-                ("assistant", truncate_chars(&m.text, MAX_MESSAGE_CHARS))
+                ("assistant", assistant_text(&m.text))
             } else {
                 ("user", format!("{}: {}", m.name, truncate_chars(&m.text, MAX_MESSAGE_CHARS)))
             };
@@ -300,7 +317,6 @@ pub mod chat {
             assert_eq!(roles, ["system", "user", "assistant", "user"]);
             assert_eq!(out[1].content, "Ali: hi");
             assert_eq!(out[2].content, "hello Ali");
-            // Sara's message and the current one are merged into one user turn.
             assert_eq!(out[3].content, "Sara: me too\nAli: and me?");
         }
 
@@ -328,6 +344,17 @@ pub mod chat {
             assert_eq!(truncate_chars("abcdef", 4), "abc…");
             assert_eq!(truncate_chars("سلام دنیا", 4).chars().count(), 4);
         }
+
+        #[test]
+        fn metadata_survives_truncation() {
+            let meta = r#"<!-- qwen_metadata: {"response_id":"r1","request_id":"q1"} -->"#;
+            let long = format!("{}{}", "x".repeat(5000), meta);
+            let h = vec![m(1, 99, "Bot", &long)];
+            let out = build_messages("", &h, 99, "U", "next", 100_000);
+            let assistant = out.iter().find(|x| x.role == "assistant").unwrap();
+            assert!(assistant.content.ends_with(meta));
+            assert!(assistant.content.chars().count() < 2200);
+        }
     }
 }
 
@@ -337,17 +364,23 @@ pub mod chat {
 pub mod client {
     //! OpenAI-compatible streaming client for the Qwen web-API proxy
     //! (see github.com/encryptarun/qwen-api).
+    //!
+    //! Continuation: the proxy appends `<!-- qwen_metadata: {...} -->` to the
+    //! assistant content. We strip it from what the user sees, but keep it in
+    //! `ChatStream::raw` so the caller can store it and send it back on the next
+    //! request. Requests of one conversation also stick to the same API key
+    //! (the upstream chat lives on that key's Qwen account).
 
     use super::keys::{cooldown_for_status, KeyPool, Lease};
-    use super::provider::{AiError, ChatMessage, LlmProvider, TextStream};
+    use super::provider::{AiError, ChatMessage, ChatStream, LlmProvider};
     use super::sse::{delta_text, SseDecoder, SseEvent};
     use super::strip::MetadataStripper;
     use async_trait::async_trait;
     use bytes::Bytes;
     use futures_util::stream::{self, Stream, StreamExt};
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::pin::Pin;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     pub struct QwenProvider {
@@ -357,6 +390,8 @@ pub mod client {
         keys: Arc<KeyPool>,
         cleanup: bool,
         cleanup_idle: Duration,
+        /// conversation (Telegram chat id) -> last key index used successfully.
+        affinity: Mutex<HashMap<i64, usize>>,
     }
 
     impl QwenProvider {
@@ -378,6 +413,7 @@ pub mod client {
                 keys: KeyPool::new(keys),
                 cleanup,
                 cleanup_idle,
+                affinity: Mutex::new(HashMap::new()),
             })
         }
 
@@ -389,6 +425,64 @@ pub mod client {
                 "thinking_mode": "fast",
             })
         }
+
+        fn preferred_key(&self, conversation: Option<i64>) -> Option<usize> {
+            let c = conversation?;
+            self.affinity.lock().unwrap_or_else(|e| e.into_inner()).get(&c).copied()
+        }
+
+        fn remember_key(&self, conversation: Option<i64>, index: usize) {
+            if let Some(c) = conversation {
+                let mut g = self.affinity.lock().unwrap_or_else(|e| e.into_inner());
+                if g.len() > 10_000 {
+                    g.clear();
+                }
+                g.insert(c, index);
+            }
+        }
+
+        async fn start(&self, conversation: Option<i64>, messages: &[ChatMessage]) -> Result<ChatStream, AiError> {
+            let body = self.body(messages);
+            let preferred = self.preferred_key(conversation);
+            let attempts = self.keys.len().clamp(1, 3);
+            let mut last = AiError::Upstream("no attempt made".into());
+            for attempt in 0..attempts {
+                let acquired = if attempt == 0 { self.keys.acquire_preferred(preferred) } else { self.keys.acquire() };
+                let lease = match acquired {
+                    Ok(l) => l,
+                    Err(wait) => return Err(AiError::KeysBusy(wait)),
+                };
+                let resp = self
+                    .http
+                    .post(format!("{}/v1/chat/completions", self.base))
+                    .bearer_auth(&lease.key)
+                    .json(&body)
+                    .send()
+                    .await;
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        self.remember_key(conversation, lease.index);
+                        return Ok(into_text_stream(Box::pin(r.bytes_stream()), lease));
+                    }
+                    Ok(r) => {
+                        let status = r.status().as_u16();
+                        let text = r.text().await.unwrap_or_default();
+                        if let Some(cd) = cooldown_for_status(status) {
+                            self.keys.cool_down(lease.index, cd, Instant::now());
+                            tracing::warn!(status, key_index = lease.index, "upstream rejected key, cooling down");
+                            last = AiError::Upstream(error_message(status, &text));
+                            continue; // try another key
+                        }
+                        return Err(AiError::Upstream(error_message(status, &text)));
+                    }
+                    Err(e) => {
+                        self.keys.cool_down(lease.index, Duration::from_secs(15), Instant::now());
+                        last = AiError::Network(e.without_url().to_string());
+                    }
+                }
+            }
+            Err(last)
+        }
     }
 
     type ByteStream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
@@ -399,19 +493,23 @@ pub mod client {
         strip: MetadataStripper,
         pending: VecDeque<Result<String, AiError>>,
         done: bool,
+        /// Every content delta, before stripping (keeps the metadata comment).
+        raw: Arc<Mutex<String>>,
         _lease: Lease, // keeps the key "in flight" until the stream is dropped
     }
 
-    fn into_text_stream(bytes: ByteStream, lease: Lease) -> TextStream {
+    fn into_text_stream(bytes: ByteStream, lease: Lease) -> ChatStream {
+        let raw = Arc::new(Mutex::new(String::new()));
         let st = State {
             bytes,
             dec: SseDecoder::new(),
             strip: MetadataStripper::new(),
             pending: VecDeque::new(),
             done: false,
+            raw: raw.clone(),
             _lease: lease,
         };
-        Box::pin(stream::unfold(st, |mut st| async move {
+        let text = Box::pin(stream::unfold(st, |mut st| async move {
             loop {
                 if let Some(item) = st.pending.pop_front() {
                     return Some((item, st));
@@ -430,6 +528,7 @@ pub mod client {
                                 SseEvent::Done => st.done = true,
                                 SseEvent::Data(d) => match delta_text(&d) {
                                     Ok(Some(t)) => {
+                                        st.raw.lock().unwrap_or_else(|e| e.into_inner()).push_str(&t);
                                         let clean = st.strip.push(&t);
                                         if !clean.is_empty() {
                                             st.pending.push_back(Ok(clean));
@@ -451,7 +550,8 @@ pub mod client {
                     None => st.done = true,
                 }
             }
-        }))
+        }));
+        ChatStream { text, raw }
     }
 
     /// Best-effort message from an upstream error body.
@@ -470,44 +570,12 @@ pub mod client {
 
     #[async_trait]
     impl LlmProvider for QwenProvider {
-        async fn stream_chat(&self, messages: &[ChatMessage]) -> Result<TextStream, AiError> {
-            let body = self.body(messages);
-            let attempts = self.keys.len().clamp(1, 3);
-            let mut last = AiError::Upstream("no attempt made".into());
-            for _ in 0..attempts {
-                let lease = match self.keys.acquire() {
-                    Ok(l) => l,
-                    Err(wait) => return Err(AiError::KeysBusy(wait)),
-                };
-                let resp = self
-                    .http
-                    .post(format!("{}/v1/chat/completions", self.base))
-                    .bearer_auth(&lease.key)
-                    .json(&body)
-                    .send()
-                    .await;
-                match resp {
-                    Ok(r) if r.status().is_success() => {
-                        return Ok(into_text_stream(Box::pin(r.bytes_stream()), lease));
-                    }
-                    Ok(r) => {
-                        let status = r.status().as_u16();
-                        let text = r.text().await.unwrap_or_default();
-                        if let Some(cd) = cooldown_for_status(status) {
-                            self.keys.cool_down(lease.index, cd, Instant::now());
-                            tracing::warn!(status, key_index = lease.index, "upstream rejected key, cooling down");
-                            last = AiError::Upstream(error_message(status, &text));
-                            continue; // try another key
-                        }
-                        return Err(AiError::Upstream(error_message(status, &text)));
-                    }
-                    Err(e) => {
-                        self.keys.cool_down(lease.index, Duration::from_secs(15), Instant::now());
-                        last = AiError::Network(e.without_url().to_string());
-                    }
-                }
-            }
-            Err(last)
+        async fn stream_chat(&self, messages: &[ChatMessage]) -> Result<ChatStream, AiError> {
+            self.start(None, messages).await
+        }
+
+        async fn stream_chat_in(&self, conversation: i64, messages: &[ChatMessage]) -> Result<ChatStream, AiError> {
+            self.start(Some(conversation), messages).await
         }
 
         async fn cleanup_idle(&self) {
@@ -560,17 +628,22 @@ pub mod client {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"adata: {\\\"a\\\":1} -->\"}}]}\n\n",
                 "data: [DONE]\n\n"
             );
-            // Split the byte stream awkwardly.
             let bytes = sse.as_bytes();
             let parts: Vec<reqwest::Result<Bytes>> = bytes.chunks(7).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
             let pool = KeyPool::new(vec!["k".into()]);
             let lease = pool.acquire().unwrap();
-            let mut s = into_text_stream(Box::pin(stream::iter(parts)), lease);
+            let reply = into_text_stream(Box::pin(stream::iter(parts)), lease);
+            let raw = reply.raw.clone();
+            let mut s = reply.text;
             let mut out = String::new();
             while let Some(c) = s.next().await {
                 out.push_str(&c.unwrap());
             }
             assert_eq!(out.trim(), "Hello");
+            // The raw text keeps the metadata comment for the next request.
+            let raw = raw.lock().unwrap().clone();
+            assert!(raw.contains("qwen_metadata"));
+            assert_eq!(super::super::strip::extract_metadata(&raw).unwrap(), "<!-- qwen_metadata: {\"a\":1} -->");
         }
 
         #[tokio::test]
@@ -578,7 +651,7 @@ pub mod client {
             let parts: Vec<reqwest::Result<Bytes>> =
                 vec![Ok(Bytes::from_static(b"data: {\"error\":{\"message\":\"quota\"}}\n\n"))];
             let pool = KeyPool::new(vec!["k".into()]);
-            let mut s = into_text_stream(Box::pin(stream::iter(parts)), pool.acquire().unwrap());
+            let mut s = into_text_stream(Box::pin(stream::iter(parts)), pool.acquire().unwrap()).text;
             assert!(matches!(s.next().await, Some(Err(AiError::Upstream(m))) if m == "quota"));
         }
     }
@@ -765,7 +838,8 @@ pub mod deliver {
     }
 
     /// Consume `stream`, show it live, then post the final answer. `stop` aborts the generation
-    /// (the text produced so far is still posted).
+    /// (the text produced so far is still posted). Generated images are downloaded and
+    /// re-uploaded to Telegram (Qwen URLs are temporary and often fail in clients).
     pub async fn deliver(
         tg: &Tg,
         opts: &DeliverOpts,
@@ -826,47 +900,63 @@ pub mod deliver {
             text.push_str("\n\n⚠️ پاسخ ناقص ماند.");
         }
 
+        // Split generated images out of the answer; they are uploaded separately.
+        let (text, images) = super::media::extract_images(&text);
         let mut ids = Vec::new();
-        let mut posted_rich = false;
-        if opts.rich {
-            posted_rich = true;
-            for (n, part) in split_text(&text, RICH_MAX).iter().enumerate() {
-                let reply = if n == 0 { opts.reply_to } else { None };
-                match tg.send_rich_message(opts.chat_id, part, reply).await {
-                    Ok(m) => ids.push(m.message_id),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "rich message failed, using plain text");
-                        for id in ids.drain(..) {
-                            let _ = tg.delete_message(opts.chat_id, id).await;
-                        }
-                        posted_rich = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if posted_rich {
+        if text.trim().is_empty() {
             if let Some(id) = live.placeholder {
                 let _ = tg.delete_message(opts.chat_id, id).await;
             }
+            if images.is_empty() {
+                return Err(stream_err.unwrap_or(AiError::Empty));
+            }
         } else {
-            for (n, part) in split_text(&text, PLAIN_MAX).iter().enumerate() {
-                let mut sent = None;
-                if n == 0 {
-                    if let Some(id) = live.placeholder {
-                        if tg.edit_message_text(opts.chat_id, id, part).await.is_ok() {
-                            sent = Some(id);
+            let mut posted_rich = false;
+            if opts.rich {
+                posted_rich = true;
+                for (n, part) in split_text(&text, RICH_MAX).iter().enumerate() {
+                    let reply = if n == 0 { opts.reply_to } else { None };
+                    match tg.send_rich_message(opts.chat_id, part, reply).await {
+                        Ok(m) => ids.push(m.message_id),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "rich message failed, using plain text");
+                            for id in ids.drain(..) {
+                                let _ = tg.delete_message(opts.chat_id, id).await;
+                            }
+                            posted_rich = false;
+                            break;
                         }
                     }
                 }
-                if sent.is_none() {
-                    let reply = if n == 0 { opts.reply_to } else { None };
-                    sent = tg.send_message(opts.chat_id, part, reply, None).await.ok().map(|m| m.message_id);
+            }
+            if posted_rich {
+                if let Some(id) = live.placeholder {
+                    let _ = tg.delete_message(opts.chat_id, id).await;
                 }
-                ids.extend(sent);
+            } else {
+                for (n, part) in split_text(&text, PLAIN_MAX).iter().enumerate() {
+                    let mut sent = None;
+                    if n == 0 {
+                        if let Some(id) = live.placeholder {
+                            if tg.edit_message_text(opts.chat_id, id, part).await.is_ok() {
+                                sent = Some(id);
+                            }
+                        }
+                    }
+                    if sent.is_none() {
+                        let reply = if n == 0 { opts.reply_to } else { None };
+                        sent = tg.send_message(opts.chat_id, part, reply, None).await.ok().map(|m| m.message_id);
+                    }
+                    ids.extend(sent);
+                }
             }
         }
-        Ok(Delivered { text, message_ids: ids })
+        ids.extend(super::media::send_images(tg, opts.chat_id, opts.reply_to, &images).await);
+
+        // Keep a non-empty assistant turn in history even for image-only answers,
+        // so the continuation metadata still has a message to ride on.
+        let history_text = if text.trim().is_empty() { "🖼 (تصویر)".to_string() } else { text };
+        Ok(Delivered { text: history_text, message_ids: ids })
     }
 
     #[cfg(test)]
@@ -907,6 +997,221 @@ pub mod deliver {
             assert!(*rx.borrow());
             r.unregister(1);
             assert!(!r.trigger(1));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ai::media
+// ---------------------------------------------------------------------------
+pub mod media {
+    //! Generated images: Qwen returns signed, short-lived CDN URLs (the qwen-api
+    //! README says to download them promptly). Passing those URLs to Telegram
+    //! (rich markdown or sendPhoto-by-URL) often fails in clients, so we download
+    //! the bytes ourselves and upload them via multipart/form-data.
+
+    use crate::tg::Tg;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    pub struct ImageRef {
+        pub url: String,
+        pub alt: String,
+    }
+
+    /// Telegram's photo upload limit is 10 MB; also our safety cap for downloads.
+    const MAX_BYTES: usize = 10 * 1024 * 1024;
+    const MAX_IMAGES: usize = 10;
+
+    fn is_http(url: &str) -> bool {
+        url.starts_with("https://") || url.starts_with("http://")
+    }
+
+    fn looks_like_image(url: &str) -> bool {
+        let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].iter().any(|e| path.ends_with(e))
+    }
+
+    /// Remove `![alt](url)` markdown images and bare image URLs from the answer.
+    /// Everything else (including non-image links and code blocks) is kept as-is.
+    pub fn extract_images(text: &str) -> (String, Vec<ImageRef>) {
+        let mut imgs: Vec<ImageRef> = Vec::new();
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(i) = rest.find("![") {
+            out.push_str(&rest[..i]);
+            let after = &rest[i + 2..];
+            let mut consumed = false;
+            if let Some(j) = after.find(']') {
+                let alt = after[..j].trim();
+                if let Some(inner) = after[j + 1..].strip_prefix('(') {
+                    if let Some(k) = inner.find(')') {
+                        let url = inner[..k].trim();
+                        if is_http(url) && imgs.len() < MAX_IMAGES && !imgs.iter().any(|m| m.url == url) {
+                            imgs.push(ImageRef { url: url.to_string(), alt: alt.to_string() });
+                            rest = &inner[k + 1..];
+                            consumed = true;
+                        }
+                    }
+                }
+            }
+            if !consumed {
+                out.push_str("![");
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+
+        // Bare image URLs on their own or inside a line.
+        let mut lines: Vec<String> = Vec::new();
+        for line in out.lines() {
+            if !line.contains("http") {
+                lines.push(line.to_string());
+                continue;
+            }
+            let mut removed = false;
+            let mut kept: Vec<&str> = Vec::new();
+            for tok in line.split_whitespace() {
+                let bare = tok.trim_matches(|c| matches!(c, '<' | '>' | '(' | ')' | '"' | '\''));
+                if is_http(bare)
+                    && looks_like_image(bare)
+                    && imgs.len() < MAX_IMAGES
+                    && !imgs.iter().any(|m| m.url == bare)
+                {
+                    imgs.push(ImageRef { url: bare.to_string(), alt: String::new() });
+                    removed = true;
+                } else {
+                    kept.push(tok);
+                }
+            }
+            lines.push(if removed { kept.join(" ") } else { line.to_string() });
+        }
+        let mut cleaned = lines.join("\n");
+        while cleaned.contains("\n\n\n") {
+            cleaned = cleaned.replace("\n\n\n", "\n\n");
+        }
+        (cleaned.trim().to_string(), imgs)
+    }
+
+    /// Download immediately (the URL may expire within minutes). Size-capped.
+    pub async fn download(url: &str) -> Option<(Vec<u8>, String)> {
+        static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let http = HTTP.get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(90))
+                .user_agent("Mozilla/5.0 (compatible; WardenBot)")
+                .build()
+                .expect("media http client")
+        });
+        let resp = http.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        if resp.content_length().is_some_and(|n| n as usize > MAX_BYTES) {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            if buf.len() + chunk.len() > MAX_BYTES {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.is_empty() {
+            return None;
+        }
+        let name = url
+            .split(['?', '#'])
+            .next()
+            .and_then(|u| u.rsplit('/').next())
+            .filter(|n| n.contains('.') && !n.is_empty())
+            .unwrap_or("image.jpg")
+            .to_string();
+        Some((buf, name))
+    }
+
+    /// Upload each image (photo, GIFs as animation; fallback: document; last
+    /// resort: send the link as text so the user still gets something).
+    pub async fn send_images(tg: &Tg, chat: i64, reply_to: Option<i64>, images: &[ImageRef]) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for img in images {
+            let Some((bytes, name)) = download(&img.url).await else {
+                tracing::warn!(url = %img.url, "image download failed; sending the link instead");
+                if let Ok(m) = tg.send_message(chat, &format!("🖼 {}", img.url), reply_to, None).await {
+                    ids.push(m.message_id);
+                }
+                continue;
+            };
+            let gif = name.to_ascii_lowercase().ends_with(".gif");
+            let (method, field) = if gif { ("sendAnimation", "animation") } else { ("sendPhoto", "photo") };
+            let caption: Option<String> = (!img.alt.is_empty()).then(|| img.alt.chars().take(1000).collect());
+            let sent = tg.send_media_bytes(method, field, chat, &bytes, &name, caption.as_deref(), reply_to).await;
+            match sent {
+                Ok(m) => ids.push(m.message_id),
+                Err(e) => {
+                    tracing::warn!(error = %e, "media upload failed, retrying as document");
+                    match tg
+                        .send_media_bytes("sendDocument", "document", chat, &bytes, &name, caption.as_deref(), reply_to)
+                        .await
+                    {
+                        Ok(m) => ids.push(m.message_id),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "document upload failed too");
+                            if let Ok(m) = tg.send_message(chat, &format!("🖼 {}", img.url), reply_to, None).await {
+                                ids.push(m.message_id);
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        ids
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn markdown_images_extracted() {
+            let t = "بفرما:\n![غروب](https://cdn.example.com/a.png?x=1&sig=abc)\nتمام.";
+            let (clean, imgs) = extract_images(t);
+            assert_eq!(clean, "بفرما:\n\nتمام.");
+            assert_eq!(imgs.len(), 1);
+            assert_eq!(imgs[0].url, "https://cdn.example.com/a.png?x=1&sig=abc");
+            assert_eq!(imgs[0].alt, "غروب");
+        }
+
+        #[test]
+        fn bare_urls_and_non_images() {
+            let t = "see https://x.io/p.jpg and https://x.io/page.html\n![x](not-a-url)";
+            let (clean, imgs) = extract_images(t);
+            assert_eq!(imgs.len(), 1);
+            assert!(clean.contains("https://x.io/page.html"));
+            assert!(clean.contains("![x](not-a-url)"));
+        }
+
+        #[test]
+        fn duplicates_and_cap() {
+            let mut t = String::new();
+            for i in 0..15 {
+                t.push_str(&format!("![a](https://x.io/{i}.png)\n"));
+            }
+            t.push_str("![dup](https://x.io/0.png)");
+            let (_, imgs) = extract_images(&t);
+            assert_eq!(imgs.len(), 10);
+        }
+
+        #[test]
+        fn plain_text_untouched() {
+            let t = "سلام\n\nخوبی؟";
+            let (clean, imgs) = extract_images(t);
+            assert_eq!(clean, t);
+            assert!(imgs.is_empty());
         }
     }
 }
@@ -964,6 +1269,26 @@ pub mod keys {
 
         fn lock(&self) -> std::sync::MutexGuard<'_, (Vec<Slot>, usize)> {
             self.slots.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Like `acquire`, but try `preferred` first when that key is usable.
+        /// Used to keep one conversation on one upstream account (chat continuity).
+        pub fn acquire_preferred(self: &Arc<Self>, preferred: Option<usize>) -> Result<Lease, Duration> {
+            if let Some(i) = preferred {
+                let now = Instant::now();
+                let mut g = self.lock();
+                if let Some(s) = g.0.get_mut(i) {
+                    if !s.cooldown_until.is_some_and(|t| t > now) {
+                        s.cooldown_until = None;
+                        s.inflight += 1;
+                        s.dirty = true;
+                        s.last_used = Some(now);
+                        let key = s.key.clone();
+                        return Ok(Lease { pool: Arc::clone(self), index: i, key });
+                    }
+                }
+            }
+            self.acquire()
         }
 
         /// Next usable key (round-robin). `Err(wait)` = every key is cooling down.
@@ -1184,6 +1509,7 @@ pub mod provider {
     use futures_util::stream::Stream;
     use serde::Serialize;
     use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1219,19 +1545,48 @@ pub mod provider {
 
     pub type TextStream = Pin<Box<dyn Stream<Item = Result<String, AiError>> + Send>>;
 
+    /// A streamed answer plus the *raw* upstream text accumulated alongside it.
+    /// The raw text keeps the hidden `<!-- qwen_metadata: {...} -->` comment that
+    /// the qwen-api proxy needs in the next `messages` array to continue the SAME
+    /// upstream chat instead of opening a new one for every message.
+    pub struct ChatStream {
+        /// Clean text deltas (metadata stripped) — what the user sees.
+        pub text: TextStream,
+        /// Full upstream content deltas, filled as `text` is consumed.
+        pub raw: Arc<Mutex<String>>,
+    }
+
+    impl ChatStream {
+        /// For providers without continuation metadata.
+        pub fn plain(text: TextStream) -> Self {
+            ChatStream { text, raw: Arc::new(Mutex::new(String::new())) }
+        }
+
+        pub fn raw_text(&self) -> String {
+            self.raw.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
     #[async_trait]
     pub trait LlmProvider: Send + Sync {
-        /// Start a streamed completion. Chunks are plain text deltas (metadata already removed).
-        async fn stream_chat(&self, messages: &[ChatMessage]) -> Result<TextStream, AiError>;
+        /// Start a streamed completion. `text` chunks are plain deltas (metadata removed).
+        async fn stream_chat(&self, messages: &[ChatMessage]) -> Result<ChatStream, AiError>;
+
+        /// Same, but the provider should keep a stable upstream account/chat for
+        /// `conversation` (key affinity), so follow-ups continue the same chat.
+        async fn stream_chat_in(&self, conversation: i64, messages: &[ChatMessage]) -> Result<ChatStream, AiError> {
+            let _ = conversation;
+            self.stream_chat(messages).await
+        }
 
         /// Delete conversations stored upstream for keys that have been idle (no-op by default).
         async fn cleanup_idle(&self) {}
     }
 
-    /// Run a completion to the end and return the full text.
+    /// Run a completion to the end and return the full clean text.
     pub async fn collect(p: &dyn LlmProvider, messages: &[ChatMessage]) -> Result<String, AiError> {
         use futures_util::StreamExt;
-        let mut s = p.stream_chat(messages).await?;
+        let mut s = p.stream_chat(messages).await?.text;
         let mut out = String::new();
         while let Some(chunk) = s.next().await {
             out.push_str(&chunk?);
@@ -1412,6 +1767,19 @@ pub mod strip {
                 rest
             }
         }
+    }
+
+    /// The LAST complete `<!-- qwen_metadata: {...} -->` comment in `s`, verbatim.
+    /// Store this together with the bot answer and send it back in the assistant
+    /// history so the proxy continues the same upstream Qwen chat.
+    pub fn extract_metadata(s: &str) -> Option<String> {
+        let mut out = None;
+        for (i, _) in s.match_indices(MARK) {
+            if let Some(j) = s[i..].find("-->") {
+                out = Some(s[i..i + j + 3].to_string());
+            }
+        }
+        out
     }
 
     /// One-shot helper for complete texts.
