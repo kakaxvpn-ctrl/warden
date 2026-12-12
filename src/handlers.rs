@@ -526,11 +526,15 @@ pub mod pipeline {
             return;
         }
 
-        // 5b. Saved `/list` words: when their owner replies to someone, post them as replies to that message.
-        if !private && !edited && !from.is_bot && !as_group {
+        // 5b. "پاچشو بگیر" as a reply: post the saved `/list` words as replies to that message (bots included).
+        if !private
+            && !edited
+            && !from.is_bot
+            && !as_group
+            && msg.text.as_deref().is_some_and(crate::panel::is_attack_trigger)
+        {
             if let Some(r) = msg.reply_to_message.as_ref() {
-                let human = r.from.as_ref().is_some_and(|u| !u.is_bot && u.id != from.id);
-                if human {
+                if r.from.as_ref().is_some_and(|u| u.id != from.id) {
                     let words = crate::panel::reply_words(&st, from.id).await;
                     if !words.is_empty() {
                         crate::panel::post_words(&st, chat.id, r.message_id, &words).await;

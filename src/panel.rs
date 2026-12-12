@@ -137,7 +137,7 @@ fn prompt(a: Awaiting) -> &'static str {
 
 fn list_prompt() -> &'static str {
     "📝 کلمه‌ها یا جمله‌ها را بفرستید؛ هر خط یک مورد (حداکثر ۲۰ مورد).\n\
-     بعد از ذخیره، هر وقت داخل گروه روی کسی ریپلای بزنید، ربات این موارد را یکی‌یکی روی همان پیام ریپلای می‌کند."
+     بعد از ذخیره، هر وقت داخل گروه روی کسی (یا ربات) ریپلای بزنید و فقط بنویسید «پاچشو بگیر»، ربات این موارد را یکی‌یکی روی همان پیام ریپلای می‌کند."
 }
 
 /// Entry point for private messages of an authorised user. Returns `true` when consumed.
@@ -306,7 +306,10 @@ async fn apply_input(st: &AppState, a: Awaiting, user: i64, text: &str) -> Resul
             }
             db::reply_lists::set_words(&st.db, user, &words).await.map_err(db_err)?;
             st.lists.invalidate(&user).await;
-            Ok(format!("✅ {} مورد ذخیره شد. از این پس با ریپلای زدن روی کسی در گروه ارسال می‌شود.", fa(words.len())))
+            Ok(format!(
+                "✅ {} مورد ذخیره شد. از این پس با ریپلای روی کسی و نوشتن «پاچشو بگیر» ارسال می‌شود.",
+                fa(words.len())
+            ))
         }
     }
 }
@@ -400,6 +403,15 @@ pub fn captcha_command(text: &str) -> Option<bool> {
         "کپچا خاموش" | "کپچا غیرفعال" | "خاموش کردن کپچا" => Some(false),
         _ => None,
     }
+}
+
+/// The only text that triggers the saved `/list` words (sent as a reply to someone).
+pub fn is_attack_trigger(text: &str) -> bool {
+    let t: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{200c}' && !c.is_ascii_punctuation() && !"!؟?.،٫…".contains(*c))
+        .collect();
+    matches!(t.as_str(), "پاچشوبگیر" | "پاچهشوبگیر" | "پاچهاشوبگیر")
 }
 
 /// Words to post for a reply by `user` (empty when the feature is off).
@@ -498,6 +510,16 @@ mod tests {
         assert_eq!(parse_words(&many).len(), MAX_WORDS);
         assert!(parse_words("  \n ").is_empty());
         assert_eq!(parse_words(&"x".repeat(900))[0].chars().count(), MAX_WORD_CHARS);
+    }
+
+    #[test]
+    fn attack_trigger_is_exact() {
+        assert!(is_attack_trigger("پاچشو بگیر"));
+        assert!(is_attack_trigger("  پاچشو  بگیر! "));
+        assert!(is_attack_trigger("پاچه‌شو بگیر"));
+        assert!(!is_attack_trigger("سلام"));
+        assert!(!is_attack_trigger("پاچشو بگیر لطفا"));
+        assert!(!is_attack_trigger("بگیر"));
     }
 
     #[test]
