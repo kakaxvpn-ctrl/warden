@@ -759,3 +759,275 @@ pub mod flags {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// db::kv  (text settings kept in `bot_flags`)
+// ---------------------------------------------------------------------------
+pub mod kv {
+    use anyhow::Result;
+    use sqlx::PgPool;
+
+    pub async fn get(pool: &PgPool, key: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT value FROM bot_flags WHERE key = $1").bind(key).fetch_optional(pool).await?)
+    }
+
+    pub async fn set(pool: &PgPool, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO bot_flags (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Missing or unparsable = `default`.
+    pub async fn get_i64(pool: &PgPool, key: &str, default: i64) -> i64 {
+        get(pool, key).await.ok().flatten().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::db::testutil;
+
+        #[tokio::test]
+        async fn text_roundtrip() {
+            let _g = testutil::lock().await;
+            let Some(pool) = testutil::pool().await else { return };
+            assert_eq!(get(&pool, "m").await.unwrap(), None);
+            set(&pool, "m", "qwen3.7-plus").await.unwrap();
+            assert_eq!(get(&pool, "m").await.unwrap().as_deref(), Some("qwen3.7-plus"));
+            set(&pool, "n", "42").await.unwrap();
+            assert_eq!(get_i64(&pool, "n", 0).await, 42);
+            assert_eq!(get_i64(&pool, "missing", 7).await, 7);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// db::usage  (daily AI usage)
+// ---------------------------------------------------------------------------
+pub mod usage {
+    use anyhow::Result;
+    use sqlx::PgPool;
+
+    const TODAY: &str = "(now() AT TIME ZONE 'Asia/Tehran')::date";
+
+    pub async fn today(pool: &PgPool, user_id: i64) -> Result<i64> {
+        let q = format!("SELECT COALESCE(SUM(count), 0)::bigint FROM ai_usage WHERE user_id = $1 AND day = {TODAY}");
+        Ok(sqlx::query_scalar(&q).bind(user_id).fetch_one(pool).await?)
+    }
+
+    /// Counts one request; returns today's new total.
+    pub async fn add(pool: &PgPool, user_id: i64) -> Result<i64> {
+        let q = format!(
+            "INSERT INTO ai_usage (user_id, day, count) VALUES ($1, {TODAY}, 1)
+             ON CONFLICT (user_id, day) DO UPDATE SET count = ai_usage.count + 1
+             RETURNING count::bigint"
+        );
+        Ok(sqlx::query_scalar(&q).bind(user_id).fetch_one(pool).await?)
+    }
+
+    /// Resets today's counter of one user.
+    pub async fn reset(pool: &PgPool, user_id: i64) -> Result<u64> {
+        let q = format!("DELETE FROM ai_usage WHERE user_id = $1 AND day = {TODAY}");
+        Ok(sqlx::query(&q).bind(user_id).execute(pool).await?.rows_affected())
+    }
+
+    /// Old days are useless; keep the table small.
+    pub async fn purge_old(pool: &PgPool) -> Result<u64> {
+        let q = format!("DELETE FROM ai_usage WHERE day < {TODAY} - 7");
+        Ok(sqlx::query(&q).execute(pool).await?.rows_affected())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::db::testutil;
+
+        #[tokio::test]
+        async fn count_and_reset() {
+            let _g = testutil::lock().await;
+            let Some(pool) = testutil::pool().await else { return };
+            assert_eq!(today(&pool, 5).await.unwrap(), 0);
+            assert_eq!(add(&pool, 5).await.unwrap(), 1);
+            assert_eq!(add(&pool, 5).await.unwrap(), 2);
+            assert_eq!(add(&pool, 6).await.unwrap(), 1);
+            assert_eq!(today(&pool, 5).await.unwrap(), 2);
+            assert_eq!(reset(&pool, 5).await.unwrap(), 1);
+            assert_eq!(today(&pool, 5).await.unwrap(), 0);
+            assert_eq!(today(&pool, 6).await.unwrap(), 1);
+            sqlx::query("INSERT INTO ai_usage VALUES (9, (now() AT TIME ZONE 'Asia/Tehran')::date - 30, 4)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(purge_old(&pool).await.unwrap(), 1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// db::captcha
+// ---------------------------------------------------------------------------
+pub mod captcha {
+    use anyhow::Result;
+    use chrono::{DateTime, Utc};
+    use sqlx::PgPool;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Pending {
+        pub chat_id: i64,
+        pub user_id: i64,
+        pub message_id: i64,
+        pub answer: i32,
+    }
+
+    /// Reserve the captcha slot of (chat, user). `false` = one is already pending.
+    pub async fn claim(pool: &PgPool, chat_id: i64, user_id: i64, answer: i32, expires: DateTime<Utc>) -> Result<bool> {
+        let r = sqlx::query(
+            "INSERT INTO captchas (chat_id, user_id, answer, expires_at) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (chat_id, user_id) DO NOTHING",
+        )
+        .bind(chat_id)
+        .bind(user_id)
+        .bind(answer)
+        .bind(expires)
+        .execute(pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    pub async fn set_message(pool: &PgPool, chat_id: i64, user_id: i64, message_id: i64) -> Result<()> {
+        sqlx::query("UPDATE captchas SET message_id = $3 WHERE chat_id = $1 AND user_id = $2")
+            .bind(chat_id)
+            .bind(user_id)
+            .bind(message_id)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Removes and returns the pending captcha (each captcha can be answered once).
+    pub async fn take(pool: &PgPool, chat_id: i64, user_id: i64) -> Result<Option<Pending>> {
+        let row: Option<(i64, i64, i64, i32)> = sqlx::query_as(
+            "DELETE FROM captchas WHERE chat_id = $1 AND user_id = $2
+             RETURNING chat_id, user_id, message_id, answer",
+        )
+        .bind(chat_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.map(|(chat_id, user_id, message_id, answer)| Pending { chat_id, user_id, message_id, answer }))
+    }
+
+    /// Removes and returns every captcha whose time is up.
+    pub async fn take_expired(pool: &PgPool) -> Result<Vec<Pending>> {
+        let rows: Vec<(i64, i64, i64, i32)> = sqlx::query_as(
+            "DELETE FROM captchas WHERE expires_at <= now() RETURNING chat_id, user_id, message_id, answer",
+        )
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(chat_id, user_id, message_id, answer)| Pending { chat_id, user_id, message_id, answer })
+            .collect())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::db::testutil;
+        use chrono::Duration;
+
+        #[tokio::test]
+        async fn claim_take_expire() {
+            let _g = testutil::lock().await;
+            let Some(pool) = testutil::pool().await else { return };
+            let later = Utc::now() + Duration::minutes(5);
+            assert!(claim(&pool, 1, 2, 10, later).await.unwrap());
+            assert!(!claim(&pool, 1, 2, 11, later).await.unwrap());
+            set_message(&pool, 1, 2, 99).await.unwrap();
+            let p = take(&pool, 1, 2).await.unwrap().unwrap();
+            assert_eq!(p, Pending { chat_id: 1, user_id: 2, message_id: 99, answer: 10 });
+            assert!(take(&pool, 1, 2).await.unwrap().is_none());
+
+            assert!(claim(&pool, 1, 3, 4, Utc::now() - Duration::seconds(1)).await.unwrap());
+            assert!(claim(&pool, 1, 4, 4, later).await.unwrap());
+            let gone = take_expired(&pool).await.unwrap();
+            assert_eq!(gone.len(), 1);
+            assert_eq!(gone[0].user_id, 3);
+            assert!(take(&pool, 1, 4).await.unwrap().is_some());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// db::reply_lists
+// ---------------------------------------------------------------------------
+pub mod reply_lists {
+    use anyhow::Result;
+    use sqlx::PgPool;
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ReplyList {
+        pub words: Vec<String>,
+        pub enabled: bool,
+    }
+
+    pub async fn get(pool: &PgPool, user_id: i64) -> Result<ReplyList> {
+        let row: Option<(Vec<String>, bool)> =
+            sqlx::query_as("SELECT words, enabled FROM reply_lists WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(pool)
+                .await?;
+        Ok(row.map(|(words, enabled)| ReplyList { words, enabled }).unwrap_or_default())
+    }
+
+    /// Replaces the words (and turns the feature on).
+    pub async fn set_words(pool: &PgPool, user_id: i64, words: &[String]) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO reply_lists (user_id, words, enabled) VALUES ($1, $2, TRUE)
+             ON CONFLICT (user_id) DO UPDATE SET words = EXCLUDED.words, enabled = TRUE, updated_at = now()",
+        )
+        .bind(user_id)
+        .bind(words)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_enabled(pool: &PgPool, user_id: i64, on: bool) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO reply_lists (user_id, enabled) VALUES ($1, $2)
+             ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
+        )
+        .bind(user_id)
+        .bind(on)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::db::testutil;
+
+        #[tokio::test]
+        async fn save_toggle() {
+            let _g = testutil::lock().await;
+            let Some(pool) = testutil::pool().await else { return };
+            assert_eq!(get(&pool, 1).await.unwrap(), ReplyList::default());
+            set_words(&pool, 1, &["الف".to_string(), "ب".to_string()]).await.unwrap();
+            let l = get(&pool, 1).await.unwrap();
+            assert_eq!(l.words, vec!["الف", "ب"]);
+            assert!(l.enabled);
+            set_enabled(&pool, 1, false).await.unwrap();
+            assert!(!get(&pool, 1).await.unwrap().enabled);
+            assert_eq!(get(&pool, 1).await.unwrap().words.len(), 2);
+        }
+    }
+}

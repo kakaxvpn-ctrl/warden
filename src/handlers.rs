@@ -55,6 +55,10 @@ pub mod ai_chat {
         if question.is_empty() {
             return;
         }
+        if let Err(text) = crate::panel::ai_gate(&st, from.id).await {
+            let _ = st.tg.send_message(chat, &text, Some(msg.message_id), None).await;
+            return;
+        }
 
         let history = match db::messages::recent(&st.db, chat, msg.message_id, st.cfg.ai_history_messages as i64).await
         {
@@ -72,6 +76,7 @@ pub mod ai_chat {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "AI request failed");
+                crate::panel::alert_creator(&st, &e).await;
                 let _ = st.tg.send_message(chat, &ai_error_text(&e), Some(msg.message_id), None).await;
                 return;
             }
@@ -116,6 +121,7 @@ pub mod ai_chat {
             }
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "AI stream failed");
+                crate::panel::alert_creator(&st, &e).await;
                 let _ = st.tg.send_message(chat, &ai_error_text(&e), Some(msg.message_id), None).await;
             }
             Err(_) => {
@@ -368,6 +374,10 @@ pub mod pipeline {
             }
             return;
         }
+        if let Some(cb) = up.callback_query {
+            crate::panel::on_callback(&st, cb).await;
+            return;
+        }
         if let Some(m) = &up.my_chat_member {
             on_my_member(&st, m).await;
             return;
@@ -402,6 +412,10 @@ pub mod pipeline {
         }
         st.see_user(&m.new_chat_member.user).await;
         st.forget_tg_admins(m.chat.id).await;
+        let was_out = m.old_chat_member.as_ref().is_some_and(|o| matches!(o.status.as_str(), "left" | "kicked"));
+        if was_out && m.new_chat_member.status == "member" {
+            crate::captcha::on_join(st, m.chat.id, &m.new_chat_member.user).await;
+        }
     }
 
     async fn handle_message(st: Arc<AppState>, msg: Message, edited: bool) {
@@ -422,10 +436,16 @@ pub mod pipeline {
         // In private chats only the owner/sudo may talk to the bot (roles live in the group).
         let role_chat = if private { st.cfg.group_chat_id } else { chat.id };
         let mut role = st.role_of(role_chat, from.id).await;
-        if private && role < Role::Sudo {
+        let creator = st.cfg.creator_id != 0 && from.id == st.cfg.creator_id;
+        if private && role < Role::Sudo && !creator {
             if msg.text.as_deref().map(str::trim) == Some("/start") {
                 let _ = st.tg.send_message(chat.id, "سلام! من ربات مدیریت گروه هستم. 🛡", None, None).await;
             }
+            return;
+        }
+
+        // Private panel / `/list` flows. Handled before storing, so keys never reach the message table.
+        if private && !edited && !from.is_bot && crate::panel::on_private_text(&st, &msg, &from).await {
             return;
         }
 
@@ -458,7 +478,26 @@ pub mod pipeline {
             return;
         }
 
+        // Captcha for new members (the chat_member update may arrive too; claims are de-duplicated).
+        if !private {
+            for u in msg.new_chat_members.iter().flatten() {
+                crate::captcha::on_join(&st, chat.id, u).await;
+            }
+        }
+
         // 4. Commands (never from bots, never on edits).
+        if !edited && !from.is_bot && !private && role >= Role::Admin {
+            if let Some(on) = msg.text.as_deref().and_then(crate::panel::captcha_command) {
+                match crate::db::flags::set_bool(&st.db, crate::captcha::FLAG, on).await {
+                    Ok(()) => {
+                        let t = if on { "🧩 کپچا فعال شد." } else { "🧩 کپچا خاموش شد." };
+                        let _ = st.tg.send_message(chat.id, t, Some(msg.message_id), None).await;
+                    }
+                    Err(e) => tracing::warn!(error = %e, "captcha flag failed"),
+                }
+                return;
+            }
+        }
         if !edited && !from.is_bot {
             if let Some(parsed) = msg.text.as_deref().and_then(parser::parse) {
                 let allowed_here = if private {
@@ -469,7 +508,6 @@ pub mod pipeline {
                             | parser::Command::AnyGroupOff
                             | parser::Command::BotOn
                             | parser::Command::BotOff
-                            | parser::Command::List(_)
                     )
                 } else {
                     !parsed.command.private_only()
@@ -486,6 +524,20 @@ pub mod pipeline {
         // 5. Enforcement (groups only; edited messages too).
         if !private && !as_group && enforce::enforce(&st, &msg, chat.id, from.id, role).await {
             return;
+        }
+
+        // 5b. Saved `/list` words: when their owner replies to someone, post them as replies to that message.
+        if !private && !edited && !from.is_bot && !as_group {
+            if let Some(r) = msg.reply_to_message.as_ref() {
+                let human = r.from.as_ref().is_some_and(|u| !u.is_bot && u.id != from.id);
+                if human {
+                    let words = crate::panel::reply_words(&st, from.id).await;
+                    if !words.is_empty() {
+                        crate::panel::post_words(&st, chat.id, r.message_id, &words).await;
+                        return;
+                    }
+                }
+            }
         }
 
         // 6. AI chat.

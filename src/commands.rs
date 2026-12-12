@@ -235,7 +235,6 @@ pub async fn execute(ctx: &Ctx<'_>, parsed: &ParsedCommand) -> bool {
         (AnyGroupOff, _) => set_any_group(ctx, false).await,
         (BotOn, _) => bot_switch(ctx, true).await,
         (BotOff, _) => bot_switch(ctx, false).await,
-        (List(payload), _) => messages::list_slides(ctx, payload).await,
         (Ban { duration }, Some(t)) => moderation::ban(ctx, t, *duration).await,
         (Unban, Some(t)) => moderation::unban(ctx, t).await,
         (Kick, Some(t)) => moderation::kick(ctx, t).await,
@@ -520,62 +519,6 @@ pub mod messages {
         // deleteMessages takes at most 100 ids per call; Tg::delete_messages batches.
         ctx.st.tg.delete_messages(ctx.chat, &ids).await;
         forget(ctx, &ids).await;
-    }
-
-    /// Maximum slides per `/list` invocation (anti-flood / anti-spam).
-    const MAX_SLIDES: usize = 20;
-
-    /// Split a `/list` payload at blank lines. Newlines inside a slide are kept.
-    pub fn split_slides(payload: &str) -> Vec<String> {
-        let mut slides = Vec::new();
-        let mut cur: Vec<&str> = Vec::new();
-        for line in payload.lines() {
-            if line.trim().is_empty() {
-                if !cur.is_empty() {
-                    slides.push(cur.join("\n").trim().to_string());
-                    cur.clear();
-                }
-            } else {
-                cur.push(line);
-            }
-        }
-        if !cur.is_empty() {
-            slides.push(cur.join("\n").trim().to_string());
-        }
-        slides.retain(|s| !s.is_empty());
-        slides
-    }
-
-    /// `/list`: every blank-line separated block is sent as its own message,
-    /// immediately one after another, each one replying to the replied-to
-    /// message (fallback: the command message itself).
-    pub async fn list_slides(ctx: &Ctx<'_>, payload: &str) {
-        let slides = split_slides(payload);
-        if slides.is_empty() {
-            ctx.reply(
-                "↩️ روی پیام یک نفر ریپلای کنید و زیرش بنویسید:\n\
-                 /list\nمتن اول\n\nمتن دوم\n\nمتن سوم\n\
-                 هر بخش با یک خط خالی جدا می‌شود و جداگانه، ریپلای روی همان پیام، ارسال می‌شود.",
-            )
-            .await;
-            return;
-        }
-        let target = ctx.reply_to_id().unwrap_or(ctx.msg.message_id);
-        let total = slides.len();
-        for slide in slides.iter().take(MAX_SLIDES) {
-            for part in crate::ai::deliver::split_text(slide, 4_000) {
-                if let Err(e) = ctx.st.tg.send_message(ctx.chat, &part, Some(target), None).await {
-                    tracing::warn!(error = %e, "list slide send failed");
-                    ctx.reply("⚠️ ارسال بعضی بخش‌ها ناموفق بود.").await;
-                    return;
-                }
-                // Small gap; Tg::call also retries on 429 flood-wait automatically.
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
-        }
-        if total > MAX_SLIDES {
-            ctx.reply(&format!("⚠️ فقط {} بخش اول ارسال شد (سقف هر دستور).", fa_num(MAX_SLIDES))).await;
-        }
     }
 
     pub async fn del_all(ctx: &Ctx<'_>, t: &TargetUser) {

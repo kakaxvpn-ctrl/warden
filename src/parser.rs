@@ -71,8 +71,6 @@ pub enum Command {
     BotOn,
     /// `/offbot` (ADMIN+): AI answers in this chat are temporarily turned off.
     BotOff,
-    /// `/list` (ADMIN+): blank-line separated slides, each sent as its own reply.
-    List(String),
 }
 
 impl Command {
@@ -101,11 +99,6 @@ pub fn parse(text: &str) -> Option<ParsedCommand> {
     if t.is_empty() {
         return None;
     }
-    // `/list` carries a free-form multi-line payload; handle it before the
-    // generic grammar (and before the command-length cap).
-    if let Some(payload) = list_payload(t) {
-        return ParsedCommand::new(Command::List(payload), None);
-    }
     if t.chars().count() > MAX_COMMAND_LEN {
         return None;
     }
@@ -132,18 +125,6 @@ pub fn parse(text: &str) -> Option<ParsedCommand> {
         }
     }
     None
-}
-
-/// `/list ...` (slash only, optional `@botname`). Keeps the raw payload:
-/// newlines and blank lines are meaningful (slide separators).
-fn list_payload(t: &str) -> Option<String> {
-    let r = t.strip_prefix('/')?;
-    let end = r.find(char::is_whitespace).unwrap_or(r.len());
-    let word = r[..end].split('@').next().unwrap_or("");
-    if !word.eq_ignore_ascii_case("list") {
-        return None;
-    }
-    Some(r[end..].trim().to_string())
 }
 
 /// Remove a leading `/` and a `@botname` suffix of the first word.

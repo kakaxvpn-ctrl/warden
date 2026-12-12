@@ -380,13 +380,13 @@ pub mod client {
     use futures_util::stream::{self, Stream, StreamExt};
     use std::collections::{HashMap, VecDeque};
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, RwLock};
     use std::time::{Duration, Instant};
 
     pub struct QwenProvider {
         http: reqwest::Client,
         base: String,
-        model: String,
+        model: RwLock<String>,
         keys: Arc<KeyPool>,
         cleanup: bool,
         cleanup_idle: Duration,
@@ -409,7 +409,7 @@ pub mod client {
             Ok(QwenProvider {
                 http,
                 base: base.trim_end_matches('/').to_string(),
-                model: model.to_string(),
+                model: RwLock::new(model.to_string()),
                 keys: KeyPool::new(keys),
                 cleanup,
                 cleanup_idle,
@@ -419,7 +419,7 @@ pub mod client {
 
         fn body(&self, messages: &[ChatMessage]) -> serde_json::Value {
             serde_json::json!({
-                "model": self.model,
+                "model": self.model.read().unwrap_or_else(|e| e.into_inner()).clone(),
                 "messages": messages,
                 "stream": true,
                 "thinking_mode": "fast",
@@ -576,6 +576,22 @@ pub mod client {
 
         async fn stream_chat_in(&self, conversation: i64, messages: &[ChatMessage]) -> Result<ChatStream, AiError> {
             self.start(Some(conversation), messages).await
+        }
+
+        fn model(&self) -> String {
+            self.model.read().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        fn set_model(&self, model: &str) {
+            *self.model.write().unwrap_or_else(|e| e.into_inner()) = model.to_string();
+        }
+
+        fn add_key(&self, key: &str) -> bool {
+            self.keys.add(key.to_string())
+        }
+
+        fn key_count(&self) -> usize {
+            self.keys.len()
         }
 
         async fn cleanup_idle(&self) {
@@ -1267,6 +1283,16 @@ pub mod keys {
             self.lock().0.len()
         }
 
+        /// Adds a key at runtime. `false` = already in the pool.
+        pub fn add(&self, key: String) -> bool {
+            let mut g = self.lock();
+            if g.0.iter().any(|s| s.key == key) {
+                return false;
+            }
+            g.0.push(Slot { key, cooldown_until: None, inflight: 0, last_used: None, dirty: false });
+            true
+        }
+
         fn lock(&self) -> std::sync::MutexGuard<'_, (Vec<Slot>, usize)> {
             self.slots.lock().unwrap_or_else(|e| e.into_inner())
         }
@@ -1392,6 +1418,17 @@ pub mod keys {
             assert_eq!(p.acquire_at(t0).unwrap().key, "k1");
             assert_eq!(p.acquire_at(t0).unwrap().key, "k1");
             assert_eq!(p.acquire_at(t0 + Duration::from_secs(61)).unwrap().key, "k0");
+        }
+
+        #[test]
+        fn keys_can_be_added_at_runtime() {
+            let p = pool(1);
+            assert!(!p.add("k0".into()));
+            assert!(p.add("new".into()));
+            assert_eq!(p.len(), 2);
+            let t0 = Instant::now();
+            p.cool_down(0, Duration::from_secs(60), t0);
+            assert_eq!(p.acquire_at(t0).unwrap().key, "new");
         }
 
         #[test]
@@ -1581,6 +1618,27 @@ pub mod provider {
 
         /// Delete conversations stored upstream for keys that have been idle (no-op by default).
         async fn cleanup_idle(&self) {}
+
+        /// Model name currently used (empty when the provider has no such notion).
+        fn model(&self) -> String {
+            String::new()
+        }
+
+        /// Switch the model at runtime (no-op by default).
+        fn set_model(&self, model: &str) {
+            let _ = model;
+        }
+
+        /// Add an API key at runtime. Returns `false` when it was already known.
+        fn add_key(&self, key: &str) -> bool {
+            let _ = key;
+            false
+        }
+
+        /// Number of API keys in rotation.
+        fn key_count(&self) -> usize {
+            0
+        }
     }
 
     /// Run a completion to the end and return the full clean text.

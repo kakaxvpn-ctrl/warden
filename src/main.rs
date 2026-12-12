@@ -4,10 +4,12 @@
 //! caches), `scheduler` (periodic jobs) and `health` (the `/health` endpoint).
 
 mod ai;
+mod captcha;
 mod commands;
 mod config;
 mod db;
 mod handlers;
+mod panel;
 mod parser;
 mod perms;
 mod tg;
@@ -26,6 +28,7 @@ pub mod state {
     use crate::ai::AiService;
     use crate::config::Config;
     use crate::db::{self, messages::NewMessage, settings::Settings};
+    use crate::panel::Awaiting;
     use crate::perms::Role;
     use crate::tg::{client::Tg, types::User};
     use moka::future::Cache;
@@ -66,6 +69,12 @@ pub mod state {
         settings: Cache<i64, Settings>,
         admins: Cache<i64, Arc<TgAdmins>>,
         seen: Cache<(i64, u64), ()>,
+        /// Private-chat input a user was asked for (panel / `/list`).
+        pub awaiting: Cache<i64, Awaiting>,
+        /// Error kinds already reported to the creator recently.
+        pub alerts: Cache<String, ()>,
+        /// `/list` words per user (empty = feature off).
+        pub lists: Cache<i64, Arc<Vec<String>>>,
         any_group: AtomicBool,
         queue: mpsc::UnboundedSender<NewMessage>,
     }
@@ -97,6 +106,9 @@ pub mod state {
                 settings: Cache::builder().max_capacity(256).time_to_live(ttl(60)).build(),
                 admins: Cache::builder().max_capacity(256).time_to_live(ttl(300)).build(),
                 seen: Cache::builder().max_capacity(50_000).time_to_live(ttl(600)).build(),
+                awaiting: Cache::builder().max_capacity(100).time_to_live(ttl(300)).build(),
+                alerts: Cache::builder().max_capacity(16).time_to_live(ttl(600)).build(),
+                lists: Cache::builder().max_capacity(100).time_to_live(ttl(300)).build(),
                 any_group: AtomicBool::new(any_group),
                 queue,
             };
@@ -272,7 +284,11 @@ mod scheduler {
                     Ok(k) => tracing::info!(removed = k, days = st.cfg.retention_days, "old messages purged"),
                     Err(e) => tracing::warn!(error = %e, "message purge failed"),
                 }
+                if let Err(e) = db::usage::purge_old(&st.db).await {
+                    tracing::warn!(error = %e, "usage purge failed");
+                }
             }
+            crate::captcha::sweep(&st).await;
             st.ai.provider.cleanup_idle().await;
             n = n.wrapping_add(1);
         }
@@ -410,6 +426,15 @@ async fn main() -> Result<()> {
         cfg.ai_cleanup,
         Duration::from_secs(cfg.ai_cleanup_idle_secs),
     )?;
+    // Settings changed from /panel survive restarts.
+    if let Ok(Some(m)) = db::kv::get(&pool, panel::MODEL_KEY).await {
+        ai::provider::LlmProvider::set_model(&provider, &m);
+    }
+    if let Ok(Some(extra)) = db::kv::get(&pool, panel::KEYS_KEY).await {
+        for k in extra.lines().map(str::trim).filter(|k| !k.is_empty()) {
+            ai::provider::LlmProvider::add_key(&provider, k);
+        }
+    }
     let ai = ai::AiService::new(Arc::new(provider));
 
     let port = cfg.port;

@@ -223,6 +223,48 @@ pub mod client {
             }
         }
 
+        /// `send_message` with an inline keyboard (`rows` of buttons, see [`button`]).
+        pub async fn send_message_kb(
+            &self,
+            chat_id: i64,
+            text: &str,
+            parse_mode: Option<&str>,
+            keyboard: &Value,
+        ) -> Result<Message, ApiError> {
+            let mut b = json!({"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": true},
+                "reply_markup": {"inline_keyboard": keyboard}});
+            if let Some(p) = parse_mode {
+                b["parse_mode"] = json!(p);
+            }
+            self.call("sendMessage", &b).await
+        }
+
+        /// Replaces the text and keyboard of a message. `keyboard` = `json!([])` removes the buttons.
+        pub async fn edit_message_kb(
+            &self,
+            chat_id: i64,
+            message_id: i64,
+            text: &str,
+            keyboard: &Value,
+        ) -> Result<Value, ApiError> {
+            self.call(
+                "editMessageText",
+                &json!({"chat_id": chat_id, "message_id": message_id, "text": text,
+                    "link_preview_options": {"is_disabled": true},
+                    "reply_markup": {"inline_keyboard": keyboard}}),
+            )
+            .await
+        }
+
+        /// Stops the button spinner; optional toast / alert text.
+        pub async fn answer_callback(&self, id: &str, text: Option<&str>, alert: bool) -> Result<bool, ApiError> {
+            let mut b = json!({"callback_query_id": id, "show_alert": alert});
+            if let Some(t) = text {
+                b["text"] = json!(t);
+            }
+            self.call("answerCallbackQuery", &b).await
+        }
+
         pub async fn edit_message_text(&self, chat_id: i64, message_id: i64, text: &str) -> Result<Value, ApiError> {
             self.call(
                 "editMessageText",
@@ -435,6 +477,7 @@ pub mod types {
         pub edited_message: Option<Message>,
         pub chat_member: Option<ChatMemberUpdated>,
         pub my_chat_member: Option<ChatMemberUpdated>,
+        pub callback_query: Option<CallbackQuery>,
         /// Bot API 10.3: the user pressed the "stop" button of a streamed draft.
         /// Kept as raw JSON; see [`stopped_generation_chat`].
         pub stopped_message_generation: Option<Value>,
@@ -519,7 +562,18 @@ pub mod types {
         pub chat: Chat,
         #[allow(dead_code)] // kept for completeness of the API mirror
         pub from: User,
+        pub old_chat_member: Option<ChatMember>,
         pub new_chat_member: ChatMember,
+    }
+
+    /// A press on an inline-keyboard button.
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct CallbackQuery {
+        pub id: String,
+        pub from: User,
+        /// The message the button belongs to (absent for very old messages).
+        pub message: Option<Message>,
+        pub data: Option<String>,
     }
 
     #[derive(Debug, Clone, Deserialize)]
